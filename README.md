@@ -1,7 +1,14 @@
 # sbm — sing-box 节点/中转管理脚本
 
 由 Muse 从零编写（不含任何第三方脚本代码）。
-版本 v0.6.1，单文件 bash；依赖 jq、curl、openssl、flock（util-linux）与 ss（iproute2），缺项时脚本会尝试通过系统包管理器安装。
+版本 v0.7.0，单文件 bash；依赖 jq、curl、openssl、flock（util-linux）与 ss（iproute2），缺项时脚本会尝试通过系统包管理器安装。
+
+## v0.7.0：Snell 官方服务端后端
+
+- Snell 节点默认改用 Surge 官方 `snell-server` 独立进程承载（v4→4.1.1、v5→5.0.1、v6→6.0.0，固定版本从 dl.nssurge.com 下载，不自更新）；sing-box 后端保留作回退（仅 v5/v6）。旧节点无后端标记时仍按 sing-box 后端运行，不自动迁移。
+- v5 官方后端同端口监听 TCP+UDP，启用 QUIC Proxy Mode；分享的 Surge 配置行自动带 `block-quic = off`。UFW 同步放行/回收官方节点端口（v5 含 UDP）。
+- 官方节点由 sbm 管理独立 systemd 服务与配置（删除节点自动清理，卸载一并回收）；官方服务端为直出进程，不能作中转入口，中转入口的 Snell 固定 sing-box 后端。
+- direct 出站默认 `prefer_ipv4`，配置重建不再冲掉该设置。
 
 ## v0.6.1：交互校验、导入与运行管理修复
 
@@ -107,7 +114,7 @@ bash sbm.sh check        # 由状态重建配置并校验
 - 节点：添加/链接查看/删除/改名改端口；12 个主菜单协议选项
   VLESS+Reality+Vision、VLESS+Reality+Vision+WBS、VLESS+WS+TLS、Trojan+WS+TLS、VLESS+gRPC+TLS、AnyTLS、
   Hysteria2（含 Salamander 混淆）、TUIC v5、Shadowsocks（含 2022）、VLESS+TCP、SOCKS5、
-  Snell v5/v6（本脚本未提供 obfs 配置；当前 Token 仅导出 v6，分享为 Surge 配置行）
+  Snell v4/v5/v6（默认官方 snell-server 后端，sing-box 后端作回退；未提供 obfs 配置；Token 仅导出 v6，分享为 Surge 配置行）
 - Shadowsocks 全量菜单：经典 4 种（aes-128-gcm / aes-256-gcm / chacha20-ietf-poly1305 /
   xchacha20-ietf-poly1305）+ SS-2022 三种（blake3-aes-128-gcm / blake3-aes-256-gcm /
   blake3-chacha20-poly1305）+ SS-2022+ShadowTLS v3 组合（公开 ShadowTLS 入站 detour

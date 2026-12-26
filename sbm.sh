@@ -5,6 +5,7 @@
 #   1. 核心只从 sing-box 官方 GitHub Release 下载, 必须取得并匹配官方 SHA-256 摘要
 #   2. 本脚本永不自更新, 不回传配置数据; 除包管理器和官方 Release 外, 仅在生成分享链接时查询公网 IP (api.ipify.org, 不发送任何配置)
 #   3. 所有状态保存在 /etc/sbm/*.json, 配置由状态文件全量重建, 可审计可回滚
+#   4. Snell 官方后端只从 Surge 官方 dl.nssurge.com 下载固定版本 snell-server (v4.1.1/v5.0.1/v6.0.0), 不自更新; sing-box 后端保留作回退
 # 用法: 以 root 运行  bash sbm.sh   (可用 SBM_ROOT=/tmp/xxx 做沙盒测试)
 set -uo pipefail
 umask 077
@@ -21,7 +22,8 @@ RELAY="$ETC/relay.json"
 META="$ETC/meta.json"
 OWNED="$ETC/.owned-files"
 CERTDIR="$SB_ETC/certs"
-VER="0.6.1"
+SNELL_ETC="$ETC/snell"
+VER="0.7.0"
 if [[ -t 1 && -t 2 && -z "${NO_COLOR:-}" ]]; then
   C_R=$'\033[0m'; C_G=$'\033[32m'; C_Y=$'\033[33m'; C_B=$'\033[36m'; C_RED=$'\033[31m'
 else
@@ -166,7 +168,8 @@ validate_prompt() {
     *"落地 Token"*) valid_token "$v" ;;
     *"解密口令"*) [[ ${#v} -ge 8 && ${#v} -le 256 ]] ;;
     *"密码 (可空)"*) [[ ${#v} -le 256 ]] ;;
-    *"Snell 版本"*) valid_choice "$v" "5 6" ;;
+    *"Snell 版本"*) valid_choice "$v" "4 5 6" ;;
+    *"Snell 后端"*) valid_choice "$v" "1 2" ;;
     *) err "该输入项尚未配置校验规则，已中止"; return 1 ;;
   esac
 }
@@ -572,6 +575,15 @@ core_uninstall() {
         systemctl disable sbm-nft >/dev/null 2>&1 || { err "无法取消 nft 服务自启，已保留状态并中止卸载"; return 1; }
       else warn "sbm-nft.service 已不再匹配 SBM 标记；保留该服务且不禁用它"; fi
     fi
+    local snell_unit snell_tag
+    for snell_unit in /etc/systemd/system/sbm-snell-*.service; do
+      [ -e "$snell_unit" ] || continue
+      if [ -f "$snell_unit" ] && [ ! -L "$snell_unit" ] && grep -Fq '(managed by sbm)' "$snell_unit"; then
+        snell_tag="${snell_unit##*/}"; snell_tag="${snell_tag%.service}"
+        systemctl stop "$snell_tag" >/dev/null 2>&1 || { err "停止 $snell_tag 失败，已中止卸载"; return 1; }
+        systemctl disable "$snell_tag" >/dev/null 2>&1 || { err "取消 $snell_tag 自启失败，已中止卸载"; return 1; }
+      fi
+    done
     systemctl daemon-reload
   fi
   if [ -f "$OWNED" ]; then
@@ -590,6 +602,13 @@ core_uninstall() {
         etc/sing-box/certs/*)
           [[ "$rel" =~ ^etc/sing-box/certs/[A-Za-z0-9_.-]+\.(crt|key)$ ]] && rm -f -- "$ROOT/$rel" ;;
         usr/local/bin/sing-box) rm -f "$SB_BIN" ;;
+        usr/local/bin/snell-server-v4.1.1|usr/local/bin/snell-server-v5.0.1|usr/local/bin/snell-server-v6.0.0) rm -f -- "$ROOT/$rel" ;;
+        etc/sbm/snell/) rmdir "$SNELL_ETC" 2>/dev/null || true ;;
+        etc/sbm/snell/*.conf)
+          [[ "$rel" =~ ^etc/sbm/snell/[A-Za-z0-9_.-]+\.conf$ ]] && [ -f "$ROOT/$rel" ] && grep -Fq '# managed by sbm' "$ROOT/$rel" && rm -f -- "$ROOT/$rel" ;;
+        etc/systemd/system/sbm-snell-*.service)
+          if [[ "$rel" =~ ^etc/systemd/system/sbm-snell-[A-Za-z0-9_.-]+\.service$ ]] && [ -f "$ROOT/$rel" ] && [ ! -L "$ROOT/$rel" ] && grep -Fq '(managed by sbm)' "$ROOT/$rel"; then rm -f -- "$ROOT/$rel"
+          else warn "保留未匹配 SBM 标记的 $rel"; fi ;;
         usr/local/bin/sbm) rm -f "$SB_LINK" ;;
         etc/systemd/system/sing-box.service)
           if [ -f "$UNIT" ] && [ ! -L "$UNIT" ] && grep -Fq 'Description=sing-box service (managed by sbm)' "$UNIT"; then rm -f "$UNIT"
@@ -624,6 +643,184 @@ dns_block() {
     ali)    echo '{"servers":[{"type":"udp","tag":"dns","server":"223.5.5.5"}],"final":"dns"}' ;;
     *)      echo '{"servers":[{"type":"udp","tag":"dns","server":"1.1.1.1"}],"final":"dns"}' ;;
   esac
+}
+
+# ---------- Snell 官方服务端后端 ----------
+# share.backend == "official" 的 Snell 节点不进 sing-box 配置, 由官方
+# snell-server 独立进程承载 (v5 同端口 TCP+UDP/QUIC Proxy Mode; v4/v6 仅 TCP)。
+# 旧节点无 backend 字段视为 sing-box 后端, 存量不自动迁移。
+snell_official_version() { # <4|5|6> -> 官方固定版本号
+  case "$1" in 4) echo 4.1.1 ;; 5) echo 5.0.1 ;; 6) echo 6.0.0 ;; *) return 1 ;; esac
+}
+snell_official_bin() { # <4|5|6>
+  local ver; ver=$(snell_official_version "$1") || return 1
+  printf '%s/usr/local/bin/snell-server-v%s' "$ROOT" "$ver"
+}
+snell_official_stag() { # 节点 tag 可含空格, 文件名/unit 名需净化
+  printf '%s' "$1" | tr -c 'A-Za-z0-9_.-' '_'
+}
+snell_official_nodes() { # 官方后端节点 (nodes+routes), 每行一个 JSON
+  jq -cs '
+    def official: .share.proto == "snell" and (.share.backend // "sing-box") == "official";
+    (.[0].nodes[]?, .[1].routes[]?) | select(official)
+    | {tag: .inbound.tag, listen: (.inbound.listen // "::"),
+       port: .inbound.listen_port, version: .share.version, psk: .share.psk}' \
+    "$NODES" "$RELAY" 2>/dev/null
+}
+snell_official_ensure_bin() { # <4|5|6>: 确保对应版本官方二进制已装 (沙盒跳过)
+  [ -n "$ROOT" ] && return 0
+  local major="$1" ver bin rel arch url tmp
+  ver=$(snell_official_version "$major") || { err "Snell 官方后端版本无效: $major"; return 1; }
+  bin=$(snell_official_bin "$major") || return 1
+  rel="usr/local/bin/snell-server-v$ver"
+  if [ -x "$bin" ]; then
+    owned_has "$rel" && return 0
+    err "发现未登记的 snell-server 二进制, 拒绝覆盖: $bin"; return 1
+  fi
+  [ ! -e "$bin" ] && [ ! -L "$bin" ] || { err "snell-server 目标不是普通文件, 拒绝覆盖: $bin"; return 1; }
+  case "$(uname -m)" in
+    x86_64) arch=amd64 ;; aarch64) arch=aarch64 ;;
+    i386|i686) arch=i386 ;; armv7l) arch=armv7l ;;
+    *) err "不支持的架构: $(uname -m)"; return 1 ;;
+  esac
+  if [ "$major" = 6 ] && [ "$arch" = armv7l ]; then
+    err "官方 snell-server v6 无 armv7l 构建, 请改用 v5 或 sing-box 后端"; return 1
+  fi
+  has curl || { err "缺少 curl, 无法下载官方 snell-server"; return 1; }
+  url="https://dl.nssurge.com/snell/snell-server-v${ver}-linux-${arch}.zip"
+  tmp=$(mktemp -d) || { err "无法创建下载临时目录"; return 1; }
+  say "下载官方 snell-server v${ver} (${arch}) ..."
+  if ! curl --proto '=https' -fL --max-time 300 -o "$tmp/snell.zip" "$url"; then
+    err "官方 snell-server 下载失败: $url"; rm -rf "$tmp"; return 1
+  fi
+  # 只解压包内名为 snell-server 的单个文件, 拒绝路径穿越成员
+  if has python3; then
+    python3 - "$tmp/snell.zip" "$tmp/snell-server" <<'PY' || { err "官方 snell-server 解压失败"; rm -rf "$tmp"; return 1; }
+import sys, zipfile
+z = zipfile.ZipFile(sys.argv[1])
+names = [n for n in z.namelist() if not n.endswith('/')]
+assert names == ['snell-server'], names
+open(sys.argv[2], 'wb').write(z.read('snell-server'))
+PY
+  elif has unzip; then
+    unzip -p "$tmp/snell.zip" snell-server > "$tmp/snell-server" || { err "官方 snell-server 解压失败"; rm -rf "$tmp"; return 1; }
+  else
+    err "缺少 python3/unzip, 无法解压官方 snell-server"; rm -rf "$tmp"; return 1
+  fi
+  [ -s "$tmp/snell-server" ] || { err "官方 snell-server 解压结果为空"; rm -rf "$tmp"; return 1; }
+  [ -d "${bin%/*}" ] || install -d -m 755 "${bin%/*}" || { rm -rf "$tmp"; err "无法创建二进制安装目录"; return 1; }
+  record_owned "$rel" || { rm -rf "$tmp"; return 1; }
+  local insttmp
+  insttmp=$(mktemp "${bin}.XXXXXX") || { rm -rf "$tmp"; return 1; }
+  if install -m 755 "$tmp/snell-server" "$insttmp" && mv -f "$insttmp" "$bin"; then
+    rm -rf "$tmp"; ok "官方 snell-server v${ver} 已安装: $bin"; return 0
+  fi
+  rm -f "$insttmp"; rm -rf "$tmp"; err "官方 snell-server 安装失败"; return 1
+}
+snell_official_sync() {
+  # 与状态文件对齐官方 Snell 服务: 写 conf/unit、清理残留、(实机)启停验证。
+  # 沙盒模式只写文件, 不下载、不调用 systemctl。
+  local rows row tag stag listen port version psk bin conf unit addr desired=" " f base utag
+  rows=$(snell_official_nodes) || { err "无法读取 Snell 官方后端节点状态"; return 1; }
+  # 官方服务端是直出进程, 不能承载中转入口 (无 outbound 路由能力)
+  if jq -e 'any(.routes[]?; .share.proto == "snell" and (.share.backend // "sing-box") == "official")' "$RELAY" >/dev/null 2>&1; then
+    err "Snell 官方后端不能作中转入口 (直出进程无法路由到落地 outbound); 请改用 sing-box 后端或删除该中转"
+    return 1
+  fi
+  [ ! -L "$SNELL_ETC" ] || { err "Snell 配置目录是符号链接, 拒绝访问: $SNELL_ETC"; return 1; }
+  [ -d "$SNELL_ETC" ] || mark_owned_if_new 'etc/sbm/snell/' "$SNELL_ETC" || return 1
+  install -d -m 700 "$SNELL_ETC" || return 1
+  [ -d "$ROOT/etc/systemd/system" ] || install -d -m 755 "$ROOT/etc/systemd/system" || return 1
+  while IFS= read -r row; do
+    [ -n "$row" ] || continue
+    tag=$(jq -r .tag <<<"$row"); listen=$(jq -r .listen <<<"$row")
+    port=$(jq -r .port <<<"$row"); version=$(jq -r .version <<<"$row")
+    psk=$(jq -r .psk <<<"$row")
+    [[ "$tag" =~ ^[A-Za-z0-9_.\ -]{1,80}$ && "$tag" != *..* ]] || { err "Snell 官方节点标识不合法: $tag"; return 1; }
+    stag=$(snell_official_stag "$tag")
+    valid_port "$port" || { err "Snell 官方节点端口不合法: $tag"; return 1; }
+    case "$version" in 4|5|6) ;; *) err "Snell 官方节点版本不合法: $tag v$version"; return 1 ;; esac
+    [[ -n "$psk" && "$psk" != *[[:cntrl:]]* ]] || { err "Snell 官方节点 PSK 无效: $tag"; return 1; }
+    if [ "$version" = 6 ] && [ "${#psk}" -lt 12 ]; then
+      err "Snell v6 PSK 至少 12 字符: $tag"; return 1
+    fi
+    desired+="$stag "
+    snell_official_ensure_bin "$version" || return 1
+    bin=$(snell_official_bin "$version") || return 1
+    case "$listen" in
+      '::'|'') addr="0.0.0.0" ;;
+      *:*) addr="[$listen]" ;;
+      *) valid_ipv4 "$listen" || { err "Snell 官方节点监听地址不合法: $tag $listen"; return 1; }; addr="$listen" ;;
+    esac
+    conf="$SNELL_ETC/$stag.conf"; unit="$ROOT/etc/systemd/system/sbm-snell-$stag.service"
+    [ ! -L "$conf" ] && { [ ! -e "$conf" ] || [ -f "$conf" ]; } || { err "Snell 配置目标异常, 拒绝覆盖: $conf"; return 1; }
+    if [ -e "$conf" ] && ! grep -Fq '# managed by sbm' "$conf"; then
+      err "发现非 sbm 管理的 Snell 配置, 拒绝覆盖: $conf"; return 1
+    fi
+    record_owned "etc/sbm/snell/$stag.conf" || return 1
+    { printf '%s\n' '# managed by sbm; do not edit'
+      printf '%s\n' '[snell-server]'
+      printf 'listen = %s:%s\n' "$addr" "$port"
+      printf 'psk = %s\n' "$psk"
+      printf '%s\n' 'obfs = off' 'ipv6 = true'
+      [ "$version" != 6 ] || printf '%s\n' 'mode = default'
+    } | atomic_write "$conf" || { err "Snell 配置写入失败: $conf"; return 1; }
+    [ ! -L "$unit" ] && { [ ! -e "$unit" ] || [ -f "$unit" ]; } || { err "Snell 服务单元目标异常, 拒绝覆盖: $unit"; return 1; }
+    if [ -e "$unit" ] && ! grep -Fq '(managed by sbm)' "$unit"; then
+      err "发现非 sbm 管理的服务单元, 拒绝覆盖: $unit"; return 1
+    fi
+    record_owned "etc/systemd/system/sbm-snell-$stag.service" || return 1
+    { printf '%s\n' '[Unit]'
+      printf 'Description=Snell server %s (managed by sbm)\n' "$tag"
+      printf '%s\n' 'After=network.target nss-lookup.target' '' '[Service]' 'User=root'
+      printf 'ExecStart=%s -c %s\n' "$bin" "$conf"
+      printf '%s\n' 'Restart=on-failure' 'RestartSec=3' 'LimitNOFILE=1048576' '' '[Install]' 'WantedBy=multi-user.target'
+    } | atomic_write "$unit" || { err "Snell 服务单元写入失败: $unit"; return 1; }
+  done <<<"$rows"
+  # 清理残留: 只动带 managed by sbm 标记的 unit/conf
+  for f in "$ROOT"/etc/systemd/system/sbm-snell-*.service; do
+    [ -e "$f" ] || continue
+    base="${f##*/}"; utag="${base#sbm-snell-}"; utag="${utag%.service}"
+    case "$desired" in *" $utag "*) continue ;; esac
+    [ -f "$f" ] && [ ! -L "$f" ] && grep -Fq '(managed by sbm)' "$f" || { warn "保留未匹配 sbm 标记的服务单元: $f"; continue; }
+    if [ -z "$ROOT" ]; then
+      systemctl stop "sbm-snell-$utag" >/dev/null 2>&1 || true
+      systemctl disable "sbm-snell-$utag" >/dev/null 2>&1 || true
+    fi
+    rm -f -- "$f" || { err "残留 Snell 服务单元清理失败: $f"; return 1; }
+    unrecord_owned "etc/systemd/system/sbm-snell-$utag.service" || return 1
+  done
+  for f in "$SNELL_ETC"/*.conf; do
+    [ -e "$f" ] || continue
+    base="${f##*/}"; utag="${base%.conf}"
+    case "$desired" in *" $utag "*) continue ;; esac
+    [ -f "$f" ] && [ ! -L "$f" ] && grep -Fq '# managed by sbm' "$f" || { warn "保留未匹配 sbm 标记的 Snell 配置: $f"; continue; }
+    rm -f -- "$f" || { err "残留 Snell 配置清理失败: $f"; return 1; }
+    unrecord_owned "etc/sbm/snell/$utag.conf" || return 1
+  done
+  [ -n "$ROOT" ] && return 0
+  systemctl daemon-reload || { err "systemd daemon-reload 失败"; return 1; }
+  while IFS= read -r row; do
+    [ -n "$row" ] || continue
+    tag=$(jq -r .tag <<<"$row"); port=$(jq -r .port <<<"$row"); version=$(jq -r .version <<<"$row")
+    stag=$(snell_official_stag "$tag")
+    systemctl enable "sbm-snell-$stag" >/dev/null 2>&1 || { err "Snell 服务自启设置失败: sbm-snell-$stag"; return 1; }
+    if ! systemctl restart "sbm-snell-$stag" || { sleep 1; ! systemctl is-active --quiet "sbm-snell-$stag"; }; then
+      err "Snell 官方服务未能正常运行: sbm-snell-$stag (journalctl -u sbm-snell-$stag)"; return 1
+    fi
+    verify_port_listen "$port" tcp || { err "Snell 官方服务未监听 TCP $port: $tag"; return 1; }
+    if [ "$version" = 5 ]; then
+      verify_port_listen "$port" udp || { err "Snell v5 官方服务未监听 UDP $port (QUIC): $tag"; return 1; }
+    fi
+  done <<<"$rows"
+  return 0
+}
+verify_port_listen() { # <port> <tcp|udp>
+  local port="$1" proto="$2" ss_args
+  has ss || { err "缺少 ss，无法确认端口监听状态"; return 1; }
+  case "$proto" in tcp) ss_args=(-H -lnt);; udp) ss_args=(-H -lnu);; *) return 1;; esac
+  ss "${ss_args[@]}" 2>/dev/null | awk -v suffix=":$port" \
+    '(substr($4, length($4)-length(suffix)+1) == suffix || substr($5, length($5)-length(suffix)+1) == suffix) {found=1} END {exit !found}'
 }
 
 rebuild_config() {
@@ -670,18 +867,22 @@ rebuild_config() {
         log: {level: "info", timestamp: true},
         dns: $dns,
         inbounds: (
-          [ $n[] | (.inbound, (.inbound_extra // [])[]) ]
-          + [ $r[] | (.inbound, (.inbound_extra // [])[]) ]
+          [ $n[] | select(.share.proto != "snell" or (.share.backend // "sing-box") != "official")
+            | (.inbound, (.inbound_extra // [])[]) ]
+          + [ $r[] | select(.share.proto != "snell" or (.share.backend // "sing-box") != "official")
+            | (.inbound, (.inbound_extra // [])[]) ]
           + (if $engine == "nft" then [] else [ $f[] | ({type: "direct", tag: .tag, listen: "::", listen_port: .listen_port,
                       override_address: .target_host, override_port: .target_port}
                      + (if .network == "tcp" or .network == "udp" then {network: .network} else {} end)) ] end)
         ),
         outbounds: (
-          [ {type: "direct", tag: "direct"}, {type: "block", tag: "block"} ]
+          [ {type: "direct", tag: "direct", domain_resolver: {server: "dns", strategy: "prefer_ipv4"}}, {type: "block", tag: "block"} ]
           + [ $r[] | .outbound ]
         ),
         route: {
-          rules: ([ ($n + $r)[] | (.route_rules // [])[] ]
+          rules: ([ ($n + $r)[]
+              | select(.share.proto != "snell" or (.share.backend // "sing-box") != "official")
+              | (.route_rules // [])[] ]
             + [ $r[] | {inbound: [(.inbound.detour // .inbound.tag)], action: "route", outbound: .outbound.tag} ]),
           final: "direct"
         }
@@ -731,6 +932,17 @@ rebuild_config() {
       return 1
     fi
     ok "服务已重启并正常运行"
+    if ! snell_official_sync; then
+      err "Snell 官方服务未能确认应用；本次配置不报告成功，正在恢复旧配置"
+      if [ -f "$ETC/.config.prev.json" ]; then
+        cp "$ETC/.config.prev.json" "$CONF"; chmod 600 "$CONF"
+        [ -z "$ROOT" ] && systemctl restart sing-box >/dev/null 2>&1 || true
+      else
+        rm -f "$CONF"
+        [ -z "$ROOT" ] && systemctl stop sing-box >/dev/null 2>&1 || true
+      fi
+      return 1
+    fi
     if ! verify_listeners; then
       err "服务未监听配置中要求的全部端口；正在恢复上一份配置"
       if [ -f "$ETC/.config.prev.json" ]; then cp "$ETC/.config.prev.json" "$CONF"; systemctl restart sing-box >/dev/null 2>&1 || true
@@ -739,6 +951,7 @@ rebuild_config() {
     fi
   else
     warn "沙盒模式：配置通过核心校验，但未启动服务或验证实际监听端口"
+    snell_official_sync || return 1
   fi
   if ! network_sync; then
     err "防火墙/转发规则未能确认应用；本次配置不报告成功，正在恢复旧配置"
@@ -763,12 +976,14 @@ verify_listeners() {
     if ! ss "${ss_args[@]}" 2>/dev/null | awk -v suffix=":$port" '(substr($4, length($4)-length(suffix)+1) == suffix || substr($5, length($5)-length(suffix)+1) == suffix) {found=1} END {exit !found}'; then
       err "$proto 端口 $port 未出现在系统监听列表中"; return 1
     fi
-  done < <(jq -r '
+  done < <({ jq -r '
     .inbounds[]? | .listen_port as $p |
     if .type == "hysteria2" or .type == "tuic" then "\($p)/udp"
     elif .type == "shadowsocks" then "\($p)/tcp", "\($p)/udp"
     elif .type == "direct" then (if .network == "tcp" then "\($p)/tcp" elif .network == "udp" then "\($p)/udp" else "\($p)/tcp", "\($p)/udp" end)
-    else "\($p)/tcp" end' "$CONF" | sort -u)
+    else "\($p)/tcp" end' "$CONF" 2>/dev/null
+    snell_official_nodes | jq -r '"\(.port)/tcp", (select(.version == 5) | "\(.port)/udp")'
+  } | sort -u)
 }
 
 
@@ -780,7 +995,7 @@ fw_active() { # 0=启用，1=未启用/沙盒，2=查询失败
   case "$status" in 'Status: active'*) return 0;; 'Status: inactive'*) return 1;; *) err "无法识别 UFW 状态"; return 2;; esac
 }
 fw_desired() {
-  jq -r '
+  { jq -r '
     def proto_of:
       if .type == "hysteria2" or .type == "tuic" then "udp"
       elif .type == "shadowsocks" then "both"
@@ -788,7 +1003,11 @@ fw_desired() {
       else "tcp" end;
     .inbounds[] | select(.listen != "127.0.0.1") | .listen_port as $p | proto_of as $pr
     | if $pr == "both" then "\($p)/tcp", "\($p)/udp" else "\($p)/\($pr)" end
-  ' "$CONF" 2>/dev/null | sort -u
+  ' "$CONF" 2>/dev/null
+    # 官方 Snell 不在 sing-box 配置里, 从状态文件合并 (v5 含 QUIC UDP)
+    snell_official_nodes | jq -r 'select(.listen != "127.0.0.1")
+      | "\(.port)/tcp", (select(.version == 5) | "\(.port)/udp")'
+  } | sort -u
 }
 fw_exists() { # <port/proto> : ufw 中是否确有这条放行 (v4/v6 任一即可)
   local status
@@ -1465,14 +1684,39 @@ build_socks5() { # <tag> <port>
      share: {proto:"socks5", username:$user, password:$pw}}'
 }
 
-build_snell() { # <tag> <port>  (sing-box 实现: 无 obfs 字段; 入站 v5/v6, 出站仅 v6)
-  local tag="$1" port="$2" v psk
-  v=$(ask "Snell 版本 [6] (5 亦可, 但 v5 不能被中转机作落地): " "6") || return 1
-  case "$v" in 5|6) ;; *) err "Snell 版本必须是 5 或 6"; return 1 ;; esac
+build_snell() { # <tag> <port>  (默认官方 snell-server 后端; sing-box 后端作回退, 其出站仅 v6)
+  local tag="$1" port="$2" v b backend psk
+  cat >&2 <<'EOF'
+  [Snell 版本]
+    4) v4
+    5) v5 (官方后端含 QUIC Proxy Mode; 不能被中转机作落地)
+    6) v6 (流量整形, 无 QUIC)
+EOF
+  v=$(ask "请选择 Snell 版本 [5]: " "5") || return 1
+  case "$v" in 4|5|6) ;; *) err "无效的 Snell 版本选择: $v"; return 1 ;; esac
+  if [ "${BUILD_FOR_RELAY:-}" = 1 ]; then
+    # 官方服务端是直出进程, 不能作中转入口; 中转入口固定 sing-box 后端
+    backend=sing-box
+    [ "$v" != 4 ] || { err "中转入口的 Snell 固定 sing-box 后端, 入站仅支持 v5/v6, 请改选版本"; return 1; }
+    warn "中转入口 Snell 使用 sing-box 后端 (官方后端为直出进程, 无法路由到落地)" >&2
+  else
+    cat >&2 <<'EOF'
+  [Snell 服务端后端]
+    1) 官方 snell-server (Surge 官方; v5 含 QUIC Proxy Mode)
+    2) sing-box 回退 (仅 v5/v6, 无 QUIC)
+EOF
+    b=$(ask "请选择 Snell 后端 [1]: " "1") || return 1
+    case "$b" in
+      1) backend=official ;;
+      2) backend=sing-box
+         [ "$v" != 4 ] || { err "sing-box 后端入站仅支持 Snell v5/v6, v4 请用官方后端"; return 1; } ;;
+      *) err "无效的 Snell 后端选择: $b"; return 1 ;;
+    esac
+  fi
   psk=$(rand_pw 16) || return 1
-  jq -n --arg tag "$tag" --argjson port "$port" --argjson ver "$v" --arg psk "$psk" '
+  jq -n --arg tag "$tag" --argjson port "$port" --argjson ver "$v" --arg psk "$psk" --arg backend "$backend" '
     {inbound: {type:"snell", tag:$tag, listen:"::", listen_port:$port, version:$ver, psk:$psk},
-     share: {proto:"snell", psk:$psk, version:$ver}}'
+     share: {proto:"snell", psk:$psk, version:$ver, backend:$backend}}'
 }
 
 # 协议编号 -> 构建函数
@@ -1500,6 +1744,17 @@ proto_name() {
     snell) echo "Snell" ;; ss-shadowtls) echo "SS2022+ShadowTLS" ;;
     *) echo "$1" ;;
   esac
+}
+
+share_label() { # <share-json>: 列表/成功文案用的协议标注 (Snell 带版本与后端)
+  local proto; proto=$(jq -r .proto <<<"$1") || { echo "$1"; return; }
+  if [ "$proto" = snell ]; then
+    if [ "$(jq -r '.backend // "sing-box"' <<<"$1")" = official ]; then
+      printf 'Snell v%s (官方)' "$(jq -r .version <<<"$1")"
+    else
+      printf 'Snell v%s (sing-box)' "$(jq -r .version <<<"$1")"
+    fi
+  else proto_name "$proto"; fi
 }
 
 # ---------- 分享链接 ----------
@@ -1558,8 +1813,12 @@ share_link() { # share_link <ip> <port> <name> <share-json>
       printf 'ss://%s@%s:%s/?plugin=shadow-tls%%3Bhost%%3D%s%%3Bpassword%%3D%s%%3Bversion%%3D3#%s' \
         "$enc" "$ip" "$port" "$(jq -r .stls_host <<<"$s")" "$(jq -r .stls_password <<<"$s")" "$name" ;;
     snell)
-      printf 'Surge 配置行: %s = snell, %s, %s, psk = %s, version = %s' \
-        "$display_name" "$ip" "$port" "$(jq -r .psk <<<"$s")" "$(jq -r .version <<<"$s")" ;;
+      local quic=""
+      if [ "$(jq -r .version <<<"$s")" = 5 ] && [ "$(jq -r '.backend // "sing-box"' <<<"$s")" = official ]; then
+        quic=", block-quic = off"
+      fi
+      printf 'Surge 配置行: %s = snell, %s, %s, psk = %s, version = %s%s' \
+        "$display_name" "$ip" "$port" "$(jq -r .psk <<<"$s")" "$(jq -r .version <<<"$s")" "$quic" ;;
     *) echo "(无分享链接)" ;;
   esac
 }
@@ -1645,7 +1904,7 @@ cat >&2 <<'EOF'
 [8] Shadowsocks
 [9] VLESS (TCP)
 [10] SOCKS5
-[11] Snell (v5/v6, Surge 系)
+[11] Snell (v4/v5/v6, 官方服务端)
 [12] VLESS + TCP + Reality + Vision + WBS (SNI 白名单)
 [0] 返回
 EOF
@@ -1670,10 +1929,10 @@ rm -f "$NODES.bak"
 write_clash_yaml || warn "节点配置已保存，但 Clash 文件未生成；请检查上方错误"
 ip=$(server_ip)
 if [ -n "$ROOT" ]; then
-  ok "节点配置已保存并通过 sing-box 检查: $name ($(proto_name "$(jq -r .share.proto <<<"$built")"))"
+  ok "节点配置已保存并通过配置检查: $name ($(share_label "$(jq -c .share <<<"$built")"))"
   warn "沙盒模式未启动服务或验证系统监听；这不代表 VPS 节点已部署成功"
 else
-  ok "节点本机部署已验证: $name ($(proto_name "$(jq -r .share.proto <<<"$built")"))；sing-box 检查通过、systemd 为 active、配置端口均已监听"
+  ok "节点本机部署已验证: $name ($(share_label "$(jq -c .share <<<"$built")"))；配置检查通过、systemd 为 active、配置端口均已监听"
 fi
 warn "以上仅为本机配置/服务验证，未测试外部客户端可达性；云防火墙、运营商路径或 IP 封锁需从外部另行确认"
 if [ -n "$ip" ]; then say " 链接: $(share_link "$ip" "$port" "$name" "$(jq -c .share <<<"$built")")"
@@ -1692,7 +1951,7 @@ if [ "$n" = 0 ]; then say "本机暂无节点"; else jq -c '.nodes[]' "$NODES" |
 local nm pt pr sh
 nm=$(jq -r .name <<<"$row"); pt=$(jq -r .inbound.listen_port <<<"$row")
 pr=$(jq -r .share.proto <<<"$row"); sh=$(jq -c .share <<<"$row")
-printf '\n%s (%s) 端口 %s\n %s\n' "$nm" "$(proto_name "$pr")" "$pt" "$(share_link "$ip" "$pt" "$nm" "$sh")"
+printf '\n%s (%s) 端口 %s\n %s\n' "$nm" "$(share_label "$sh")" "$pt" "$(share_link "$ip" "$pt" "$nm" "$sh")"
 done; fi
 if [ "$rn" != "0" ]; then
 say ""; say "中转入口:"
@@ -1700,7 +1959,7 @@ jq -c '.routes[]' "$RELAY" | while read -r row; do
 local nm pt pr sh
 nm=$(jq -r .name <<<"$row"); pt=$(jq -r .inbound.listen_port <<<"$row")
 pr=$(jq -r .share.proto <<<"$row"); sh=$(jq -c .share <<<"$row")
-printf '\n%s (%s -> 落地 %s) 端口 %s\n %s\n' "$nm" "$(proto_name "$pr")" "$(jq -r .outbound.tag <<<"$row")" "$pt" "$(share_link "$ip" "$pt" "$nm" "$sh")"
+printf '\n%s (%s -> 落地 %s) 端口 %s\n %s\n' "$nm" "$(share_label "$sh")" "$(jq -r .outbound.tag <<<"$row")" "$pt" "$(share_link "$ip" "$pt" "$nm" "$sh")"
 done
 fi
 }
@@ -1957,7 +2216,7 @@ menu_protocols
 c=$(ask "选择中转入口协议 [0 取消]: " "0") || return 1; [ "$c" = "0" ] && return
 port=$(ask_port "中转监听端口 [随机]: " "$(rand_port)") || return 1
 tag=$(uniq_tag r "$name") || return 1
-built=$(build_by_choice "$c" "$tag" "$port") || { err "入口创建失败"; return 1;}
+built=$(BUILD_FOR_RELAY=1 build_by_choice "$c" "$tag" "$port") || { err "入口创建失败"; return 1;}
 outbound=$(jq --arg t "out-$tag" '.tag = $t' <<<"$outbound")
 jq -n --arg name "$name" --argjson b "$built" --argjson ob "$outbound" \
 '$b + {name:$name, outbound:$ob}' | atomic_write "$ETC/.route.json" || { err "中转临时状态写入失败"; return 1; }
